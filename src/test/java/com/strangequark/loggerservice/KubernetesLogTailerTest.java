@@ -24,7 +24,7 @@ public class KubernetesLogTailerTest {
     void kubernetesLogIsIndexedTest() {
         KubernetesLogTailer kubernetesLogTailer = new KubernetesLogTailer(openSearchService);
 
-        kubernetesLogTailer.processLogs("2026-09-18T13:00:00Z Application started", "pod-id:app", "authservice");
+        kubernetesLogTailer.processLine("2026-09-18T13:00:00Z Application started", "pod-id:app", "authservice");
 
         verify(openSearchService).indexLog(logEntryCaptor.capture(), anyString());
         assertEquals("pod-id:app", logEntryCaptor.getValue().getContainerId());

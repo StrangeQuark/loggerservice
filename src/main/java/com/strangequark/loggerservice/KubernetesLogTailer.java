@@ -116,13 +116,6 @@ public class KubernetesLogTailer {
         String serviceName = pod.getMetadata().getLabels().get("com.msinit.service-name");
 
         try {
-            String existingLogs = kubernetesClient.pods().inNamespace(namespace)
-                    .withName(podName)
-                    .inContainer(containerName)
-                    .usingTimestamps()
-                    .getLog();
-            processLogs(existingLogs, containerId, serviceName);
-
             try(LogWatch logWatch = kubernetesClient.pods().inNamespace(namespace)
                     .withName(podName)
                     .inContainer(containerName)
@@ -138,14 +131,6 @@ public class KubernetesLogTailer {
         } finally {
             activeTails.remove(containerId);
         }
-    }
-
-    void processLogs(String logs, String containerId, String serviceName) {
-        if(logs == null || logs.isBlank())
-            return;
-
-        for(String line : logs.split("\\R"))
-            processLine(line, containerId, serviceName);
     }
 
     void processLine(String line, String containerId, String serviceName) {
