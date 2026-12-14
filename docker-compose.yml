@@ -32,10 +32,10 @@ services:
       dashboards:
         condition: service_healthy
     ports:
-      - "6030:6030"
+      - "${SERVER_PORT}:${SERVER_PORT}"
     restart: unless-stopped
     healthcheck:
-      test: [ "CMD", "curl", "-f", "http://localhost:6030/api/logger/health" ]
+      test: [ "CMD", "curl", "-f", "http://localhost:${SERVER_PORT}/api/logger/health" ]
       interval: 10s
       timeout: 5s
       retries: 20
