@@ -65,8 +65,8 @@ pipeline {
                         return
                     }
 
-                    sh "docker compose --env-file loggerservice.env up --build --wait"
-                    echo "All containers are up and healthy."
+                    sh "docker compose --env-file loggerservice.env up --build -d --wait --wait-timeout 600"
+                    echo "Compose startup checks passed."
                 }
             }
         }
