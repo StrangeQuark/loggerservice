@@ -46,6 +46,10 @@ public class DockerLogTailer {
 
     @PostConstruct
     public void start() {
+        start(DOCKER_LOG_DIR);
+    }
+
+    void start(Path dockerLogDir) {
         executor = new ThreadPoolExecutor(
                 tailerThreadCount,
                 tailerThreadCount,
@@ -54,7 +58,7 @@ public class DockerLogTailer {
                 new ArrayBlockingQueue<>(tailerThreadCount)
         );
 
-        watcherThread = new Thread(() -> watchContainers(), "docker-log-watcher");
+        watcherThread = new Thread(() -> watchContainers(dockerLogDir), "docker-log-watcher");
         watcherThread.start();
     }
 
@@ -69,27 +73,15 @@ public class DockerLogTailer {
             executor.shutdownNow();
     }
 
-    private void watchContainers() {
-        LOGGER.info("Watching Docker containers directory: " + DOCKER_LOG_DIR);
-        try (WatchService watchService = FileSystems.getDefault().newWatchService()) {
-            DOCKER_LOG_DIR.register(watchService, StandardWatchEventKinds.ENTRY_CREATE);
+    private void watchContainers(Path dockerLogDir) {
+        LOGGER.info("Watching Docker containers directory: " + dockerLogDir);
+        try {
+            // Process existing logs on startup, including those from stopped containers.
+            scanContainers(dockerLogDir, false);
 
-            // Tail all existing containers on startup
-            try (Stream<Path> containerDirs = Files.list(DOCKER_LOG_DIR)) {
-                containerDirs.filter(Files::isDirectory)
-                        .filter(this::isLogCollectionEnabled)
-                        .forEach(this::startTailingIfNeeded);
-            }
-
-            // Watch for new containers
-            while (true) {
-                WatchKey key = watchService.take();
-                for (WatchEvent<?> event : key.pollEvents()) {
-                    Path newDir = DOCKER_LOG_DIR.resolve((Path) event.context());
-                    if (Files.isDirectory(newDir))
-                        startTailingIfNeeded(newDir);
-                }
-                key.reset();
+            while (!Thread.currentThread().isInterrupted()) {
+                Thread.sleep(logScanInterval);
+                scanContainers(dockerLogDir, true);
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -98,49 +90,29 @@ public class DockerLogTailer {
         }
     }
 
-    private void startTailingIfNeeded(Path containerDir) {
-        LOGGER.info("Container directory detected: " + containerDir);
+    private void scanContainers(Path dockerLogDir, boolean runningOnly) throws IOException {
+        try (Stream<Path> containerDirs = Files.list(dockerLogDir)) {
+            containerDirs.filter(Files::isDirectory)
+                    .forEach(containerDir -> startTailingIfNeeded(containerDir, runningOnly));
+        }
+    }
+
+    private void startTailingIfNeeded(Path containerDir, boolean runningOnly) {
         Path logFile = containerDir.resolve(containerDir.getFileName().toString() + "-json.log");
 
-        if (activeTails.containsKey(logFile))
+        if (activeTails.containsKey(logFile) || !Files.isRegularFile(logFile)
+                || !isLogCollectionEnabled(containerDir)
+                || (runningOnly && !isContainerRunning(containerDir)))
+            return;
+
+        FutureTask<Void> tail = new FutureTask<>(() -> startTail(containerDir, logFile), null);
+        if (activeTails.putIfAbsent(logFile, tail) != null)
             return;
 
         try {
-            // Watch the container directory for the log file if not present
-            executor.submit(() -> {
-                try {
-                    if (Files.exists(logFile)) {
-                        if (isLogCollectionEnabled(containerDir))
-                            startTail(containerDir, logFile);
-                        else
-                            LOGGER.info("Skipping log collection for {}", containerDir);
-                        return;
-                    }
-
-                    LOGGER.info("Waiting for log file to appear: {}", logFile);
-                    try (WatchService watchService = FileSystems.getDefault().newWatchService()) {
-                        containerDir.register(watchService, StandardWatchEventKinds.ENTRY_CREATE);
-
-                        while (true) {
-                            WatchKey key = watchService.take();
-                            for (WatchEvent<?> event : key.pollEvents()) {
-                                Path created = containerDir.resolve((Path) event.context());
-                                if (created.equals(logFile)) {
-                                    if (isLogCollectionEnabled(containerDir))
-                                        startTail(containerDir, logFile);
-                                    else
-                                        LOGGER.info("Skipping log collection for {}", containerDir);
-                                    return;
-                                }
-                            }
-                            key.reset();
-                        }
-                    }
-                } catch (Exception e) {
-                    LOGGER.error("Error watching container dir {}: {}", containerDir, e.getMessage());
-                }
-            });
+            executor.execute(tail);
         } catch (RejectedExecutionException e) {
+            activeTails.remove(logFile, tail);
             LOGGER.error("Unable to start log tail for {}. Active tails: {}, queued tasks: {}",
                     logFile, activeTails.size(), executor.getQueue().size());
         }
@@ -174,14 +146,15 @@ public class DockerLogTailer {
                         .forEach(f -> processHistoricalLogs(containerDir, f));
             }
 
-            // Process the active log once, then continue tailing through the same file handle
-            Future<?> future = executor.submit(() -> tailFile(containerDir, logFile));
-            activeTails.put(logFile, future);
             LOGGER.info("Starting to tail {}. Active tails: {}, queued tasks: {}",
                     logFile, activeTails.size(), executor.getQueue().size());
-
+            tailFile(containerDir, logFile);
         } catch (Exception e) {
             LOGGER.error("Failed to start tail for {}: {}", logFile, e.getMessage());
+        } finally {
+            activeTails.remove(logFile);
+            LOGGER.info("Stopped tailing {}. Active tails: {}, queued tasks: {}",
+                    logFile, activeTails.size(), executor.getQueue().size());
         }
     }
 
@@ -241,10 +214,6 @@ public class DockerLogTailer {
             } catch (IOException e) {
                 LOGGER.error("Error closing {}: {}", logFile, e.getMessage());
             }
-
-            activeTails.remove(logFile);
-            LOGGER.info("Stopped tailing {}. Active tails: {}, queued tasks: {}",
-                    logFile, activeTails.size(), executor.getQueue().size());
         }
     }
 

@@ -5,14 +5,21 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.Map;
 
 import org.mockito.ArgumentCaptor;
+import org.springframework.test.util.ReflectionTestUtils;
 
+import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 
@@ -121,6 +128,49 @@ public class DockerLogTailerTest {
         DockerLogTailer dockerLogTailer = new DockerLogTailer(null);
 
         assertTrue(dockerLogTailer.isContainerRunning(containerDir));
+    }
+
+    @Test
+    void stoppedContainerReleasesTailAndRestartResumesIndexing() throws Exception {
+        Path authDir = Files.createDirectory(containerDir.resolve("auth-container"));
+        Path logFile = authDir.resolve("auth-container-json.log");
+        writeContainerState(authDir, true);
+        Files.writeString(logFile, """
+                {"log":"before restart","time":"2026-09-06T12:00:00Z"}
+                """);
+
+        OpenSearchService openSearchService = mock(OpenSearchService.class);
+        DockerLogTailer tailer = new DockerLogTailer(openSearchService);
+        ReflectionTestUtils.setField(tailer, "logScanInterval", 25);
+        ReflectionTestUtils.setField(tailer, "tailerThreadCount", 1);
+
+        tailer.start(containerDir);
+        try {
+            verify(openSearchService, timeout(5000))
+                    .indexLog(argThat(entry -> "before restart".equals(entry.getMessage())), anyString());
+
+            writeContainerState(authDir, false);
+            await().until(() -> ((Map<?, ?>) ReflectionTestUtils.getField(tailer, "activeTails")).isEmpty());
+
+            writeContainerState(authDir, true);
+            Files.writeString(logFile, """
+                    {"log":"after restart","time":"2026-09-06T12:01:00Z"}
+                    """, StandardOpenOption.APPEND);
+
+            verify(openSearchService, timeout(5000))
+                    .indexLog(argThat(entry -> "after restart".equals(entry.getMessage())), anyString());
+        } finally {
+            tailer.stop();
+        }
+    }
+
+    private void writeContainerState(Path directory, boolean running) throws Exception {
+        Files.writeString(directory.resolve("config.v2.json"), """
+                {
+                  "Config": { "Labels": { "com.msinit.log": "true" } },
+                  "State": { "Running": %s }
+                }
+                """.formatted(running));
     }
 
     @Test
